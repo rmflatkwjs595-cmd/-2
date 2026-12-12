@@ -15,6 +15,7 @@ build_db.py(배치 수집기)와 app.py(백엔드)가 함께 쓰는 순수 계�
 """
 
 import json
+import math
 import re
 from datetime import date as _date
 
@@ -116,14 +117,23 @@ def parse_amount(text):
     return sign * total
 
 
-def tick_round(price):
-    """미국 주식 호가 단위(1센트)로 반올림. 1달러 미만은 0.0001 단위."""
+def tick_round(price, mode="nearest"):
+    """미국 주식 호가 단위(1센트)로 반올림. 1달러 미만은 0.0001 단위.
+
+    mode='up'/'down'은 하한·상한 보정용이다.
+    """
     if price is None:
         return None
     p = float(price)
-    if abs(p) < 1:
-        return round(p, 4)
-    return round(p, 2)
+    step = 0.0001 if abs(p) < 1 else 0.01
+    q = p / step
+    if mode == "up":
+        q = math.ceil(q - 1e-7)
+    elif mode == "down":
+        q = math.floor(q + 1e-7)
+    else:
+        q = round(q)
+    return round(q * step, 4 if step < 0.01 else 2)
 
 
 def pct(a, b):
@@ -1758,6 +1768,10 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
     if (entry - stop) / entry < 0.035:
         wider = [p for p in below if entry * 0.90 <= p <= entry * 0.958]
         stop = tick_round(max(wider) if wider else entry * 0.955)
+    # 손절가는 분할 매수 하단(buy_low)과 현재가 모두에서 최소 3% 아래여야 한다.
+    stop_ceiling = tick_round(min(buy_lo, close) * 0.97, "down")
+    if stop > stop_ceiling:
+        stop = stop_ceiling
     risk_pct = (entry - stop) / entry * 100.0
 
     tgt_cands = []
@@ -1776,7 +1790,14 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
     ceiling = entry * 1.28
     ups = sorted({round(p, 2) for _, p in tgt_cands if p and floor < p <= ceiling})
     target1 = ups[0] if ups else tick_round(entry * 1.10)
-    target2 = max([p for p in ups if p > target1 * 1.05], default=tick_round(target1 * 1.08))
+    # 목표가는 눌림목 진입가가 아니라 '지금 사도 남는' 수준이어야 한다:
+    # 현재가 대비 최소 +5%를 하한선으로 두고, 저항선·피보 확장·컨센서스가 더 위면 그대로 쓴다.
+    min_target = tick_round(close * 1.05, "up")
+    if target1 < min_target:
+        higher = [p for p in ups if p >= min_target]
+        target1 = higher[0] if higher else min_target
+    target2 = max([p for p in ups if p > target1 * 1.05],
+                  default=tick_round(target1 * 1.08, "up"))
 
     ret = (target1 / entry - 1) * 100.0
     rr = ((target1 - entry) / max(1, entry - stop))
