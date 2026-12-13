@@ -1602,6 +1602,35 @@ def search_all(conn, q, limit=12):
     return out
 
 
+# ------------------------------------------------------- 섹터 전 종목
+@app.get("/api/sector/<no>")
+def sector(no):
+    """섹터(예: SEMI) 구성 전 종목 — 누르면 그 종목 실시간 분석으로 연결된다."""
+    no = (no or "").strip().upper()
+    if not re.match(r"^[A-Z]{2,8}$", no):
+        return jsonify(error="bad_sector"), 400
+    items = []
+    conn = db()
+    if conn is not None:
+        try:
+            for r in conn.execute(
+                    "SELECT s.code,s.name,s.price,s.change_pct,s.market_value,"
+                    "(SELECT MAX(score) FROM analysis a WHERE a.code=s.code) AS sc "
+                    "FROM sector_members m JOIN stocks s ON s.code=m.code "
+                    "WHERE m.sector_no=? ORDER BY s.market_value DESC", (no,)):
+                items.append({"code": r["code"], "name": r["name"],
+                              "price": r["price"],
+                              "chg": round(r["change_pct"] or 0, 2),
+                              "value": (r["market_value"] or 0),
+                              "score": r["sc"], "preferred": False})
+        except sqlite3.Error:
+            items = []
+        finally:
+            conn.close()
+    return jsonify(ok=True, no=no, name=build_db.SECTOR_NAMES.get(no, no),
+                   total=len(items), src="db", items=items)
+
+
 @app.get("/api/search")
 def search():
     q = (request.args.get("q") or "").strip()
