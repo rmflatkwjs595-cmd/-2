@@ -512,11 +512,22 @@ def get_news(sess, symbol, limit=15):
 FUND_TYPES = ("annualOperatingRevenue", "annualTotalRevenue", "annualOperatingIncome",
               "annualNetIncome",
               "annualStockholdersEquity", "annualOrdinarySharesNumber",
-              "annualGrossProfit", "annualDilutedEPS")
+              "annualGrossProfit", "annualDilutedEPS",
+              # 정량·재무 분석용: 재고·매출채권·부채·현금흐름·유동성
+              "annualInventory", "annualAccountsReceivable",
+              "annualTotalLiabilitiesNetMinorityInterest",
+              "annualCurrentAssets", "annualCurrentLiabilities",
+              "annualCashAndCashEquivalents",
+              "annualOperatingCashFlow", "annualFreeCashFlow",
+              "quarterlyOperatingRevenue", "quarterlyOperatingIncome")
 
 
 def get_fundamentals(sess, symbol):
-    """야후 fundamentals-timeseries → {type: {연도: 값}} (연간)."""
+    """야후 fundamentals-timeseries → {type: {연도: 값}} (연간).
+
+    분기 항목(quarterly*)은 한 연도에 여러 분기가 오므로 {타입: [{d, v}]} 시계열로,
+    연간 항목은 {타입: {연도: 값}}으로 담는다.
+    """
     now = int(time.time())
     params = {"symbol": symbol, "type": ",".join(FUND_TYPES),
               "period1": now - int(86400 * 365 * 9), "period2": now + 86400}
@@ -526,6 +537,15 @@ def get_fundamentals(sess, symbol):
         for res in (d or {}).get("timeseries", {}).get("result") or []:
             typ = (res.get("meta", {}).get("type") or [None])[0]
             if not typ:
+                continue
+            if typ.startswith("quarterly"):
+                rows = [{"d": r.get("asOfDate"),
+                         "v": (r.get("reportedValue") or {}).get("raw")}
+                        for r in res.get(typ) or []]
+                rows = [r for r in rows if r["d"] and r["v"] is not None]
+                rows.sort(key=lambda x: x["d"])
+                if rows:
+                    out[typ] = rows
                 continue
             series = {}
             for row in res.get(typ) or []:
@@ -674,13 +694,21 @@ def _pct(series, year):
 
 
 def build_fundamentals(fund, price):
-    """야후 연간 재무 → {years:[{title,revenue,op_income,...,per,pbr}], forecast}."""
+    """야후 연간·분기 재무 → {years:[...], quarters:[...], forecast}."""
     rev = fund.get("annualOperatingRevenue") or fund.get("annualTotalRevenue") or {}
     op = fund.get("annualOperatingIncome") or {}
     ni = fund.get("annualNetIncome") or {}
     eq = fund.get("annualStockholdersEquity") or {}
     sh = fund.get("annualOrdinarySharesNumber") or fund.get("annualDilutedEPS") or {}
     gp = fund.get("annualGrossProfit") or {}
+    inv = fund.get("annualInventory") or {}
+    ar = fund.get("annualAccountsReceivable") or {}
+    liab = fund.get("annualTotalLiabilitiesNetMinorityInterest") or {}
+    ca = fund.get("annualCurrentAssets") or {}
+    cl = fund.get("annualCurrentLiabilities") or {}
+    cash = fund.get("annualCashAndCashEquivalents") or {}
+    ocf = fund.get("annualOperatingCashFlow") or {}
+    fcf = fund.get("annualFreeCashFlow") or {}
     years_sorted = sorted(set(list(rev) + list(ni) + list(eq)))[-5:]
     years = []
     for y in years_sorted:
@@ -696,12 +724,28 @@ def build_fundamentals(fund, price):
             "net_margin": round(n / r * 100, 1) if (n and r) else None,
             "roe": round(n / e * 100, 1) if (n and e) else None,
             "debt_ratio": None,
+            # 재고·매출채권·부채·현금흐름 — 정량 건전성 판정용
+            "inventory": inv.get(y), "receivables": ar.get(y),
+            "liabilities": liab.get(y), "equity": e,
+            "current_assets": ca.get(y), "current_liabilities": cl.get(y),
+            "cash": cash.get(y), "ocf": ocf.get(y), "fcf": fcf.get(y),
             "eps": round(eps, 2) if eps is not None else None,
             "bps": round(bps, 2) if bps is not None else None,
             "per": round(price / eps, 1) if (price and eps and eps > 0) else None,
             "pbr": round(price / bps, 2) if (price and bps and bps > 0) else None,
         })
-    return {"years": years, "all_years": years, "forecast": None}
+    return {"years": years, "all_years": years, "forecast": None,
+            "quarters": build_quarters(fund)}
+
+
+def build_quarters(fund):
+    """분기 매출·영업이익 → [{d, revenue, op_income}] 오름차순(최근 5분기)."""
+    qrev = {r["d"]: r["v"] for r in (fund.get("quarterlyOperatingRevenue") or [])}
+    qop = {r["d"]: r["v"] for r in (fund.get("quarterlyOperatingIncome") or [])}
+    out = []
+    for d in sorted(set(list(qrev) + list(qop))):
+        out.append({"d": d, "revenue": qrev.get(d), "op_income": qop.get(d)})
+    return out
 
 
 def collect_stock(sess, item, log=print, min_bars=60):
@@ -1332,17 +1376,58 @@ def _rebuild_sectors(conn):
     print("섹터·시나리오 재생성: %s" % intra["summary"])
 
 
+def refresh_finance(conn, log=print, workers=8):
+    """저장된 종목의 연간·분기 재무만 다시 받아 fundamentals를 갱신한다.
+
+    전체 재수집 없이 정량 분석(매출·OPM·재고·매출채권·현금흐름·부채)을 채울 때 쓴다.
+    실패한 종목은 기존 값을 유지한다.
+    """
+    rows = conn.execute("SELECT code, price FROM stocks").fetchall()
+    codes = [r[0] for r in rows]
+    prices = {r[0]: r[1] for r in rows}
+    cur = conn.cursor()
+    done = [0]
+
+    def work(code):
+        s = session()
+        try:
+            fund = get_fundamentals(s, code)
+            if not fund:
+                return code, None
+            return code, build_fundamentals(fund, prices.get(code))
+        except Exception:                                   # noqa: BLE001
+            return code, None
+        finally:
+            s.close()
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for code, fund in ex.map(work, codes):
+            if fund and fund.get("years"):
+                cur.execute("INSERT OR REPLACE INTO fundamentals(code,json) VALUES(?,?)",
+                            (code, json.dumps(fund, ensure_ascii=False)))
+                done[0] += 1
+    conn.commit()
+    log("    재무 갱신: %d/%d종목 (%.1fs)" % (done[0], len(codes), time.time() - t0))
+    return done[0]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--codes", default="")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--rebuild-only", action="store_true")
+    ap.add_argument("--refresh-finance", action="store_true",
+                    help="저장된 종목의 연간·분기 재무만 다시 받아 fundamentals 갱신")
     ap.add_argument("--reseed-sim", action="store_true",
                     help="과거 시뮬 추천(source='sim')을 지금 로직으로 다시 계산해 교체")
     args = ap.parse_args()
 
     conn = db()
+    if args.refresh_finance:
+        print("[재무 갱신] 연간·분기 재무 다시 받기(매출·OPM·재고·채권·FCF·부채)")
+        refresh_finance(conn, workers=args.workers)
     if args.rebuild_only:
         print("[추천 이력] 과거 pending 채점 · 시뮬 시드 · 복기가중 재학습")
         repair_source_review_note(conn)
