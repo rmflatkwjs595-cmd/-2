@@ -231,6 +231,12 @@ def _ensure_seeded(conn):
                 rec_date TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
                 rec_price REAL, buy_low REAL, buy_high REAL,
                 target_price REAL, stop_price REAL, score REAL, mlp_prob REAL,
+                target_day REAL, target_swing REAL, target_long REAL,
+                hit_day INTEGER DEFAULT 0, hit_swing INTEGER DEFAULT 0,
+                hit_long INTEGER DEFAULT 0, hit_stage TEXT, stop_date TEXT,
+                resolved_day_date TEXT, resolved_swing_date TEXT,
+                resolved_long_date TEXT, days_day INTEGER, days_swing INTEGER,
+                days_long INTEGER,
                 status TEXT NOT NULL DEFAULT 'pending', resolved_date TEXT,
                 hold_days INTEGER, max_ret REAL, min_ret REAL, final_ret REAL,
                 vol_ratio REAL, flip_day INTEGER DEFAULT 0,
@@ -318,6 +324,46 @@ def _sync_bundle_db_if_newer():
         pass
 
 
+_STAGE_COLS_OK = False
+
+
+def _ensure_stage_cols(conn):
+    """3단계 목표가·달성 컬럼이 없는 DB(예전 번들·사본)를 한 번만 맞춘다."""
+    global _STAGE_COLS_OK
+    if _STAGE_COLS_OK:
+        return
+    try:
+        have = {r["name"] for r in conn.execute(
+            "PRAGMA table_info(recommendation_history)").fetchall()}
+    except sqlite3.Error:
+        _STAGE_COLS_OK = True
+        return
+    if not have:
+        _STAGE_COLS_OK = True
+        return
+    added = False
+    for col in ("target_day REAL", "target_swing REAL", "target_long REAL",
+                "hit_day INTEGER DEFAULT 0", "hit_swing INTEGER DEFAULT 0",
+                "hit_long INTEGER DEFAULT 0", "hit_stage TEXT", "stop_date TEXT",
+                "resolved_day_date TEXT", "resolved_swing_date TEXT",
+                "resolved_long_date TEXT",
+                "days_day INTEGER", "days_swing INTEGER", "days_long INTEGER"):
+        if col.split()[0] in have:
+            continue
+        try:
+            conn.execute("ALTER TABLE recommendation_history ADD COLUMN %s" % col)
+            added = True
+        except sqlite3.Error:
+            pass
+    if added:
+        conn.commit()
+    try:
+        build_db.backfill_stage_targets(conn)
+    except Exception:                                       # noqa: BLE001
+        pass
+    _STAGE_COLS_OK = True
+
+
 def db():
     _sync_bundle_db_if_newer()
     if not os.path.exists(DB_PATH):
@@ -326,6 +372,7 @@ def db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     _ensure_seeded(conn)
+    _ensure_stage_cols(conn)
     return conn
 
 
@@ -446,11 +493,16 @@ REC_RECENT = 10            # /api/load에 싣는 최근 추천·채점 건수(64
 REC_TAG = {"hit_target": "hit", "hit_stop": "stop", "expired": "exp", "pending": "wait"}
 
 
-def _rec_short_note(status, days):
-    """트래커 목록용 한 줄 요약(긴 복기 코멘트는 /api/recs에서)."""
+def _rec_short_note(status, days, stage=None, hit_day=0):
+    """트래커 목록용 한 줄 요약(긴 복기 코멘트는 /api/recs에서) — 달성 단계까지."""
     d = int(days or 0)
-    if status == "hit_target":
-        return "%d거래일 만에 목표가 터치" % d
+    if stage == "long":
+        return "1·2·3차 모두 달성"
+    if stage == "swing":
+        return ("1·2차 달성 · 3차 대기" if hit_day else "2차 스윙까지 달성") if status != "hit_stop" \
+            else "2차 스윙 터치 뒤 손절"
+    if stage == "day":
+        return "1차 단타 달성 · 2차 미달"
     if status == "hit_stop":
         return "%d거래일 만에 손절가 이탈" % d
     if status == "expired":
@@ -464,15 +516,23 @@ def _rec_row(r, brief=True):
            "nm": r["name"] or r["code"], "st": REC_TAG.get(status, "wait"),
            "rec": r["rec_price"], "tg": r["target_price"], "sl": r["stop_price"],
            "src": "sim" if (r["source"] or "live") == "sim" else "live"}
+    # 3단계 목표가와 달성 단계 — 복기 카드 배지·필터용
+    hd = int(r["hit_day"] or 0)
+    hs = int(r["hit_swing"] or 0)
+    hl = int(r["hit_long"] or 0)
+    row["td"] = r["target_day"]
+    row["tl"] = r["target_long"]
+    row["hd"], row["hs"], row["hl"] = hd, hs, hl
+    row["stg"] = r["hit_stage"] or ""
     for key, col in (("mx", "max_ret"), ("mn", "min_ret")):
         v = r[col]
         row[key] = round(v, 1) if v is not None else None
     if r["final_ret"] is not None:
         row["ret"] = round(r["final_ret"], 1)
+    row["dy"] = r["hold_days"]
     if brief:
-        row["dy"] = r["hold_days"]
         row["buy"] = [r["buy_low"], r["buy_high"]]
-        row["note"] = _rec_short_note(status, r["hold_days"])
+        row["note"] = _rec_short_note(status, r["hold_days"], r["hit_stage"], hd)
     else:
         row["res"] = r["resolved_date"]
         row["days"] = r["hold_days"]
@@ -494,13 +554,16 @@ def rec_stats(conn, recent=REC_RECENT):
         rows = conn.execute(
             "SELECT rec_date,code,name,status,source,rec_price,buy_low,buy_high,"
             "target_price,stop_price,score,mlp_prob,resolved_date,hold_days,"
-            "max_ret,min_ret,final_ret,review_note FROM recommendation_history "
+            "max_ret,min_ret,final_ret,review_note,target_day,target_swing,target_long,"
+            "hit_day,hit_swing,hit_long,hit_stage FROM recommendation_history "
             "ORDER BY rec_date DESC, score DESC").fetchall()
     except sqlite3.Error:
         return None
     if not rows:
         return {"n": 0, "hit": 0, "stop": 0, "exp": 0, "wait": 0, "graded": 0,
                 "win": None, "live": 0, "sim": 0, "w": ml_model.REPLAY_WEIGHT,
+                "stages": {"den": 0, "day": 0, "swing": 0, "long": 0,
+                           "pday": None, "pswing": None, "plong": None},
                 "recent": []}
     cnt = {"hit": 0, "stop": 0, "exp": 0, "wait": 0}
     live = 0
@@ -509,6 +572,18 @@ def rec_stats(conn, recent=REC_RECENT):
         if (r["source"] or "live") == "live":
             live += 1
     graded = cnt["hit"] + cnt["stop"] + cnt["exp"]
+
+    def _stg(rows_):
+        den = sum(1 for r in rows_ if (r["status"] or "pending") != "pending"
+                  or int(r["hold_days"] or 0) > 0)
+        d = sum(int(r["hit_day"] or 0) for r in rows_)
+        sw = sum(int(r["hit_swing"] or 0) for r in rows_)
+        ln = sum(int(r["hit_long"] or 0) for r in rows_)
+
+        def pct(x):
+            return int(round(x * 100.0 / den)) if den else None
+        return {"den": den, "day": d, "swing": sw, "long": ln,
+                "pday": pct(d), "pswing": pct(sw), "plong": pct(ln)}
     # 최근 채점 결과를 먼저, 남는 자리는 가장 최근(오늘) 추천으로 채운다
     resolve = [r for r in rows if (r["status"] or "pending") != "pending"]
     pending = [r for r in rows if (r["status"] or "pending") == "pending"]
@@ -527,6 +602,7 @@ def rec_stats(conn, recent=REC_RECENT):
             "aw": (round(sum(wins) / len(wins), 1) if wins else None),
             "al": (round(sum(losses) / len(losses), 1) if losses else None),
             "live": live, "sim": len(rows) - live, "w": ml_model.REPLAY_WEIGHT,
+            "stages": _stg(rows),
             "recent": [_rec_row(r) for r in pick[:recent]]}
 
 
@@ -1372,7 +1448,10 @@ def recs():
             rows = conn.execute(
                 "SELECT rec_date,code,name,status,source,rec_price,buy_low,buy_high,"
                 "target_price,stop_price,score,mlp_prob,resolved_date,hold_days,"
-                "max_ret,min_ret,final_ret,review_note FROM recommendation_history "
+                "max_ret,min_ret,final_ret,review_note,target_day,target_swing,"
+                "target_long,hit_day,hit_swing,hit_long,hit_stage,stop_date,"
+                "resolved_day_date,resolved_swing_date,resolved_long_date,"
+                "days_day,days_swing,days_long FROM recommendation_history "
                 "ORDER BY rec_date DESC, status='pending', score DESC LIMIT 500").fetchall()
         except sqlite3.Error:
             return jsonify(items=[], stats=None, message="추천 이력 테이블이 없습니다.")
@@ -1526,6 +1605,34 @@ def _fresh_mlp(conn, code, model):
         return None
 
 
+def _rec_hist(conn, code, limit=6):
+    """상세 화면용 추천 복기 이력 — 그 종목이 어떤 단계까지 달성했는지."""
+    try:
+        rows = conn.execute(
+            "SELECT rec_date,status,source,rec_price,stop_price,target_day,target_swing,"
+            "target_long,hit_day,hit_swing,hit_long,hit_stage,days_day,days_swing,"
+            "days_long,stop_date,hold_days,max_ret,min_ret,final_ret,review_note,"
+            "resolved_day_date,resolved_swing_date,resolved_long_date "
+            "FROM recommendation_history WHERE code=? ORDER BY rec_date DESC LIMIT ?",
+            (code, limit)).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for r in rows:
+        out.append({
+            "d": (r["rec_date"] or "")[5:], "st": REC_TAG.get(r["status"] or "pending", "wait"),
+            "src": r["source"] or "live", "rec": r["rec_price"], "sl": r["stop_price"],
+            "td": r["target_day"], "ts": r["target_swing"], "tl": r["target_long"],
+            "hd": int(r["hit_day"] or 0), "hs": int(r["hit_swing"] or 0),
+            "hl": int(r["hit_long"] or 0), "stg": r["hit_stage"] or "",
+            "dd": r["days_day"], "ds": r["days_swing"], "dl": r["days_long"],
+            "dy": r["hold_days"], "mx": (round(r["max_ret"], 1) if r["max_ret"] is not None else None),
+            "mn": (round(r["min_ret"], 1) if r["min_ret"] is not None else None),
+            "ret": (round(r["final_ret"], 1) if r["final_ret"] is not None else None),
+            "note": r["review_note"] or ""})
+    return out
+
+
 @app.get("/api/stock/<code>")
 def stock(code):
     code = (code or "").strip().upper()
@@ -1577,7 +1684,7 @@ def stock(code):
                 return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                                candles_day=candles["day"], candles_week=candles["week"],
                                candles_month=candles["month"], candles_year=candles["year"],
-                               mas=mas)
+                               mas=mas, rec_hist=_rec_hist(conn, code))
         finally:
             conn.close()
 
