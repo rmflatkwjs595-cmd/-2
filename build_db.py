@@ -37,6 +37,7 @@ import requests
 
 import analyst
 import ml_model
+import review_learner
 import sectors
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1042,6 +1043,7 @@ def rebuild(conn):
     except Exception:                                       # noqa: BLE001
         pass
     mlp_model_data = ml_model.load_model(conn)
+    review_rules = review_learner.load_rules(conn)
     codes = [r[0] for r in cur.execute("SELECT code FROM stocks").fetchall()]
     n = 0
     for code in codes:
@@ -1075,7 +1077,8 @@ def rebuild(conn):
         a = analyst.analyze_stock(item, bars, metrics, fund, [], news, [], [],
                                   consensus, regime=regime,
                                   weekly=weekly, monthly=monthly, analog=analog,
-                                  index_closes=_index_closes(market), mlp=mlp)
+                                  index_closes=_index_closes(market), mlp=mlp,
+                                  review_rules=review_rules)
         if a:
             a["industry"] = row[5] or ""
             a["industry_no"] = row[4] or ""
@@ -1780,6 +1783,7 @@ def main():
             print("    기존 시뮬 추천 %d건 삭제 → 새 로직으로 재현" % max(0, n or 0))
         seed_simulated_recommendations(conn)
         evaluate_recommendations(conn)
+        review_learner.analyze_and_learn(conn, log=print)
         build_pattern_pool(conn)
         model = ml_model.train_from_db(conn, log=print)
         if model:
@@ -1881,6 +1885,7 @@ def main():
     evaluate_recommendations(conn)
     seed_simulated_recommendations(conn)
     evaluate_recommendations(conn)
+    review_learner.analyze_and_learn(conn, log=print)
     build_pattern_pool(conn)
     nn = ml_model.train_from_db(conn, log=print)
     if nn:

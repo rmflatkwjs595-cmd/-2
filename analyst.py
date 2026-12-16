@@ -2245,7 +2245,7 @@ def quant_block(fundamentals, metrics, market=None, price=None, industry=None):
 def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
                   research, consensus, index_bars=None, regime=None,
                   weekly=None, monthly=None, yearly=None, analog=None,
-                  index_closes=None, mlp=None):
+                  index_closes=None, mlp=None, review_rules=None):
     """한 종목의 전체 리포트를 만든다. 없는 값은 안전하게 건너뛴다.
 
     배치 스캔은 60일 이상만 모으지만(퀄리티), 라이브 단일 종목은 신규상장주도
@@ -2355,13 +2355,11 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
     base_total = (0.20 * tech_score["score"] + 0.14 * wave["score"] + 0.24 * fund +
                   0.14 * flow_score["score"] + 0.12 * news_score["score"] +
                   0.16 * mtf["score"])
-    total = (0.92 * base_total + 0.08 * analog_score
-             if analog_score is not None else base_total)
-    # 자가학습 신경망(MLP) 의견을 종합 점수의 10%로 반영
+    analog_adj = ((analog_score - 45.0) * 0.18) if analog_score is not None else 0.0
     MLP_WEIGHT = 0.10
     mlp_score = mlp.get("score") if mlp else None
-    if mlp_score is not None:
-        total = (1.0 - MLP_WEIGHT) * total + MLP_WEIGHT * mlp_score
+    mlp_adj = ((mlp_score - 50.0) * 0.30) if mlp_score is not None else 0.0
+    total = 50.0 + (base_total - 50.0) * 1.35 + analog_adj + mlp_adj
 
     # 제리 예상 상승 시점 — D+1·D+3·D+5·D+10 확률·기대수익률에 차트 타점·수급·ATR·재료를 더한다
     rise = rise_forecast({"mlp": mlp or {}, "setups": setups, "signals": ind,
@@ -2373,6 +2371,16 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
                         if rise.get(k)})
 
     scenario = make_scenario(close, tech, wave, sup, res, consensus, total)
+    rev_delta, rev_notes = 0.0, []
+    if review_rules:
+        try:
+            import review_learner
+            rev_delta, rev_notes = review_learner.apply_rules(
+                bars, scenario.get("stop"), close, review_rules)
+            if rev_delta:
+                total = clamp(total + rev_delta)
+        except Exception:                                   # noqa: BLE001
+            rev_delta, rev_notes = 0.0, []
     guide = position_guide(regime, int(round(clamp(total))), scenario)
     levels = levels_table(sup, res, close, scenario["stop"], scenario["target1"])
     if not levels:
@@ -2380,6 +2388,8 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
 
     # 태그 · 한 줄 요약
     tags = []
+    if abs(rev_delta) >= 1.5:
+        tags.append("복기학습 %+.0f점" % rev_delta)
     if wave["phase"] in ("w3", "w2"):
         tags.append("엘리엇 " + wave["label"])
     elif wave["phase"] == "w5":
@@ -2455,6 +2465,7 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         "analog": analog,
         "rise": (rise or None),
         "mlp": mlp_out,
+        "review_adj": ({"delta": rev_delta, "notes": rev_notes} if rev_notes else None),
         "risk": {"guide": guide, "levels": levels},
         "quant": quant,
         "comment": comment,
