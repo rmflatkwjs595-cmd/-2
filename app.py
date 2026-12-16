@@ -1905,5 +1905,57 @@ def health():
     )
 
 
+@app.get("/api/sync")
+def api_sync():
+    """GitHub(-2)에 올라간 최신 미국판 DB 강제 동기화."""
+    try:
+        import urllib.request, time, json as _json
+        gh_url = f"https://raw.githubusercontent.com/rmflatkwjs595-cmd/-2/main/analyst.db?t={int(time.time())}"
+        try:
+            ref_req = urllib.request.Request(
+                "https://api.github.com/repos/rmflatkwjs595-cmd/-2/commits/main",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/vnd.github.v3+json"},
+            )
+            with urllib.request.urlopen(ref_req, timeout=8) as r_ref:
+                if r_ref.status == 200:
+                    sha = _json.loads(r_ref.read().decode("utf-8")).get("sha")
+                    if sha:
+                        gh_url = f"https://raw.githubusercontent.com/rmflatkwjs595-cmd/-2/{sha}/analyst.db"
+        except Exception:
+            pass
+        req = urllib.request.Request(gh_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status == 200:
+                raw_data = resp.read()
+                if len(raw_data) > 5_000_000:
+                    tmp_p = DB_PATH + ".sync.tmp"
+                    with open(tmp_p, "wb") as f_s:
+                        f_s.write(raw_data)
+                    if _built_db_ok(tmp_p):
+                        os.replace(tmp_p, DB_PATH)
+                        finish = datetime.datetime.now(KST)
+                        conn = sqlite3.connect(DB_PATH, timeout=30)
+                        try:
+                            conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_ts',?)",
+                                         (str(int(finish.timestamp())),))
+                            conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_at',?)",
+                                         (_refresh_stamp_text(finish),))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        state = _refresh_state()
+                        state["running"] = False
+                        state["last_ok"] = _refresh_stamp_text(finish)
+                        _save_refresh_state(state)
+                        return jsonify({"ok": True, "trade_date": _db_trade_date(DB_PATH), "size": len(raw_data)})
+                    else:
+                        try: os.remove(tmp_p)
+                        except OSError: pass
+                        return jsonify({"ok": False, "error": "db verification failed"}), 500
+        return jsonify({"ok": False, "error": "download status not 200"}), 502
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5057, debug=False)
