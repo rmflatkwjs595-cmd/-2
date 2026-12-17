@@ -1370,8 +1370,12 @@
       '</button>';
     $("mkt").innerHTML=html;
 
-    $("asof").textContent=(state.load&&state.load.trade_date)||"-";
-    $("foot-date").textContent=(state.load&&state.load.trade_date)||"-";
+    var kstAt=(state.load&&state.load.mlp_info&&state.load.mlp_info.at)||"";
+    var kstDate=kstAt?kstAt.slice(0,10):"";
+    var td=(state.load&&state.load.trade_date)||"-";
+    var dateTxt=(kstDate&&kstDate!==td)?(kstAt+" KST (미장 "+td+")"):(kstAt?kstAt+" KST":td);
+    $("asof").textContent=dateTxt;
+    $("foot-date").textContent=dateTxt;
     $("cnt").textContent=(state.load&&state.load.count?state.load.count+"종목":"");
     renderGlobalDetail();
     var gd=$("gdet"); if(gd) gd.hidden=!state.gopen;
