@@ -1112,6 +1112,7 @@ def carry_jerry(old, a, check_date=True):
         a["score"] = old["score"]
         if isinstance(a.get("scores"), dict):
             a["scores"]["total"] = old["score"]
+    analyst.sync_stance(a)          # 점수가 바뀌면 7단계 등급도 같이 맞춘다
     return a
 
 
